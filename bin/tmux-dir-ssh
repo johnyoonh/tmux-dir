@@ -1,0 +1,28 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+# SSH entrypoint for clients that cannot send a remote command.
+# Used by the iPhone/Termius source-IP hook in ~/.zshrc.
+# Use the default tmux server so mobile clients see the same directory-backed
+# sessions as local shells.
+export TMUX_DIR_TMUX_BIN="${TMUX_DIR_TMUX_BIN:-tmux}"
+export TMUX_DIR_TMUX_ARGS="${TMUX_DIR_TMUX_ARGS:-}"
+export TMUX_DIR_ATTACH_FLAGS="${TMUX_DIR_ATTACH_FLAGS:-}"
+export TMUX_DIR_CREATE_IF_EMPTY="${TMUX_DIR_CREATE_IF_EMPTY:-1}"
+export TMUX_DIR_CLEAR_HISTORY_ON_CONNECT="${TMUX_DIR_CLEAR_HISTORY_ON_CONNECT:-0}"
+
+clear_existing_history() {
+  [[ "$TMUX_DIR_CLEAR_HISTORY_ON_CONNECT" == "1" ]] || return 0
+
+  local pane_id
+  command "$TMUX_DIR_TMUX_BIN" ${=TMUX_DIR_TMUX_ARGS} list-panes -a -F '#{pane_id}' 2>/dev/null |
+    while IFS= read -r pane_id; do
+      [[ -n "$pane_id" ]] || continue
+      command "$TMUX_DIR_TMUX_BIN" ${=TMUX_DIR_TMUX_ARGS} clear-history -t "$pane_id" 2>/dev/null || true
+    done || true
+}
+
+clear_existing_history
+
+script_dir="$(cd "${0:h}" && /bin/pwd -P)"
+exec "$script_dir/tmux-dir" "$@"

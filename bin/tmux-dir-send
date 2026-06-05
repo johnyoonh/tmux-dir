@@ -1,0 +1,54 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  tmux-dir-send [directory-or-session] -- command...
+
+Send a command to a tmux-dir session, then attach to that session.
+USAGE
+}
+
+die() {
+  print -u2 -- "tmux-dir-send: $*"
+  exit 1
+}
+
+if (( $# == 0 )); then
+  usage
+  exit 2
+fi
+
+target=""
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ "${1:-}" != "--" ]]; then
+  target="$1"
+  shift
+fi
+
+[[ "${1:-}" == "--" ]] || die "expected -- before command"
+shift
+(( $# )) || die "missing command"
+
+cmd="$*"
+
+if [[ -n "$target" && ! -d "$target" ]] && tmux has-session -t "=$target" 2>/dev/null; then
+  session="$target"
+else
+  dir="${target:-$PWD}"
+  [[ -d "$dir" ]] || die "not a directory or existing session: $dir"
+  dir="$(cd "$dir" && /bin/pwd -P)"
+  session="$(tmux-dir --name "$dir")"
+  if ! tmux has-session -t "=$session" 2>/dev/null; then
+    tmux new-session -d -s "$session" -c "$dir"
+  fi
+  tmux set-option -q -t "$session" @dir_path "$dir"
+fi
+
+tmux send-keys -t "=$session" -- "$cmd" Enter
+exec tmux attach-session -t "=$session"

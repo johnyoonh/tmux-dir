@@ -1,0 +1,346 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  tmux-dir [--cc] [--choose] [directory-or-session]
+  tmux-dir --name [directory]
+  tmux-dir --list
+  tmux-dir --update-current
+  tmux-dir --colorize
+
+Create or attach to a tmux session backed by a local directory.
+USAGE
+}
+
+die() {
+  print -u2 -- "tmux-dir: $*"
+  exit 1
+}
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+tmux() {
+  command "${TMUX_DIR_TMUX_BIN:-tmux}" ${=TMUX_DIR_TMUX_ARGS:-} "$@"
+}
+
+canonical_dir() {
+  local dir="${1:-$PWD}"
+  [[ -d "$dir" ]] || return 1
+  (cd "$dir" && /bin/pwd -P)
+}
+
+sanitize_name() {
+  local leaf="$1"
+  leaf="${leaf//[^A-Za-z0-9_-]/-}"
+  leaf="${leaf##[-.]}"
+  leaf="${leaf%%[-.]}"
+  [[ -n "$leaf" ]] || leaf="root"
+  print -r -- "$leaf"
+}
+
+path_hash() {
+  print -rn -- "$1" | shasum -a 1 | awk '{print substr($1, 1, 4)}'
+}
+
+session_exists() {
+  tmux has-session -t "=$1" 2>/dev/null
+}
+
+session_dir() {
+  tmux show-options -qv -t "$1" @dir_path 2>/dev/null || true
+}
+
+name_for_dir() {
+  local dir="$1" base hash name n stored
+  base="$(sanitize_name "${dir:t}")"
+
+  if ! session_exists "$base"; then
+    print -r -- "$base"
+    return 0
+  fi
+
+  stored="$(session_dir "$base")"
+  if [[ "$stored" == "$dir" ]]; then
+    print -r -- "$base"
+    return 0
+  fi
+
+  hash="$(path_hash "$dir")"
+  name="${base}-${hash}"
+  if ! session_exists "$name" || [[ "$(session_dir "$name")" == "$dir" ]]; then
+    print -r -- "$name"
+    return 0
+  fi
+
+  n=2
+  while session_exists "${name}-${n}" && [[ "$(session_dir "${name}-${n}")" != "$dir" ]]; do
+    (( n++ ))
+  done
+  print -r -- "${name}-${n}"
+}
+
+name_for_dir_update() {
+  local dir="$1" current="$2" base hash name n
+  base="$(sanitize_name "${dir:t}")"
+  if [[ "$base" == "$current" ]] || ! session_exists "$base" || [[ "$(session_dir "$base")" == "$dir" ]]; then
+    print -r -- "$base"
+    return 0
+  fi
+
+  hash="$(path_hash "$dir")"
+  name="${base}-${hash}"
+  if [[ "$name" == "$current" ]] || ! session_exists "$name" || [[ "$(session_dir "$name")" == "$dir" ]]; then
+    print -r -- "$name"
+    return 0
+  fi
+
+  n=2
+  while [[ "${name}-${n}" != "$current" ]] && session_exists "${name}-${n}" && [[ "$(session_dir "${name}-${n}")" != "$dir" ]]; do
+    (( n++ ))
+  done
+  print -r -- "${name}-${n}"
+}
+
+ensure_session() {
+  local name="$1" dir="$2"
+  if ! session_exists "$name"; then
+    tmux new-session -d -s "$name" -c "$dir"
+  fi
+  tmux set-option -q -t "$name" @dir_path "$dir"
+}
+
+update_current_session() {
+  [[ -n "${TMUX:-}" ]] || return 0
+
+  local active current dir desired adopt
+  active="$(tmux display-message -p '#{pane_active}' 2>/dev/null || true)"
+  [[ "$active" == "1" ]] || return 0
+
+  current="$(tmux display-message -p '#{session_name}' 2>/dev/null || true)"
+  [[ -n "$current" ]] || return 0
+
+  dir="$(canonical_dir "$PWD")" || return 0
+  desired="$(name_for_dir_update "$dir" "$current")"
+  adopt="$(tmux show-option -gqv @tmux_dir_adopt_existing_on_cd 2>/dev/null || true)"
+
+  if [[ "$adopt" == "on" ]] &&
+      [[ "$desired" != "$current" ]] &&
+      session_exists "$desired" &&
+      [[ "$(session_dir "$desired")" == "$dir" ]]; then
+    tmux set-option -q -t "$desired" @dir_path "$dir" 2>/dev/null || true
+    tmux switch-client -t "=$desired" 2>/dev/null || return 0
+    if [[ -z "$(tmux list-clients -t "=$current" -F '#{client_tty}' 2>/dev/null)" ]]; then
+      tmux kill-session -t "=$current" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
+  tmux set-option -q -t "$current" @dir_path "$dir" 2>/dev/null || true
+  if [[ "$desired" != "$current" ]] && ! session_exists "$desired"; then
+    tmux rename-session -t "=$current" "$desired" 2>/dev/null || return 0
+    tmux set-option -q -t "$desired" @dir_path "$dir" 2>/dev/null || true
+  fi
+}
+
+attach_session() {
+  local name="$1" mode="$2" dir="${3:-}"
+  local -a attach_flags
+  if [[ -n "${TMUX_DIR_ATTACH_FLAGS:-}" ]]; then
+    attach_flags=(-f "$TMUX_DIR_ATTACH_FLAGS")
+  fi
+
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "=$name"
+    exit 0
+  fi
+  if [[ "$mode" == "cc" ]]; then
+    if [[ -n "$dir" ]]; then
+      exec tmux -CC new-session -A -s "$name" -c "$dir"
+    fi
+    exec tmux -CC new-session -A -s "$name"
+  fi
+  exec tmux attach-session "${attach_flags[@]}" -t "=$name"
+}
+
+list_sessions() {
+  tmux list-sessions -F '#S	#{@dir_path}	#{session_activity}' 2>/dev/null |
+    awk -F '\t' 'NF >= 2 && $2 != "" { print $0 }' |
+    sort -t "$(printf '\t')" -k3,3nr |
+    awk -F '\t' '{ printf "%s\t%s\n", $1, $2 }'
+}
+
+colorize_sessions() {
+  awk -F '\t' '
+    BEGIN {
+      esc = sprintf("%c", 27)
+      reset = esc "[0m"
+      name_color = esc "[38;5;81m"
+      path_color = esc "[38;5;250m"
+    }
+    {
+      path = $2
+      accent = esc "[38;5;250m"
+      if (path ~ /\/(sync|vault|cloud)\//) {
+        accent = esc "[38;5;213m"
+      } else if (path ~ /\/docs?\//) {
+        accent = esc "[38;5;114m"
+      } else if (path ~ /\/github\//) {
+        accent = esc "[38;5;75m"
+      } else if (path ~ /\/\.config\//) {
+        accent = esc "[38;5;221m"
+      } else if (path ~ /\/tmp|\/private\/tmp/) {
+        accent = esc "[38;5;203m"
+      } else if (path ~ /\/\.codex/) {
+        accent = esc "[38;5;141m"
+      }
+      printf "%s%-22s%s\t%s%s%s\n", name_color, $1, reset, accent, path, reset
+    }
+  '
+}
+
+choose_session() {
+  local rows display_rows choice name fzf_cmd self
+  self="$(cd "${0:h}" && /bin/pwd -P)/${0:t}"
+  rows="$(list_sessions || true)"
+  if [[ -z "$rows" && "${TMUX_DIR_CREATE_IF_EMPTY:-0}" == "1" ]]; then
+    local dir
+    dir="$(canonical_dir "$PWD")" || die "not a directory: $PWD"
+    name="$(name_for_dir "$dir")"
+    ensure_session "$name" "$dir"
+    print -r -- "$name"
+    return 0
+  fi
+  [[ -n "$rows" ]] || die "no directory-backed tmux sessions found"
+
+  if have fzf || [[ -x /opt/homebrew/bin/fzf ]]; then
+    fzf_cmd="$(command -v fzf 2>/dev/null || print -r -- /opt/homebrew/bin/fzf)"
+    display_rows="$(print -r -- "$rows" | colorize_sessions)"
+    choice="$(
+      print -r -- "$display_rows" |
+        "$fzf_cmd" \
+          --ansi \
+          --color='bg:-1,bg+:#263238,fg:#d0d7de,fg+:#ffffff' \
+          --color='hl:#f2cc60,hl+:#ffd866,info:#7aa2f7,prompt:#7dcfff,pointer:#ff9e64,marker:#9ece6a,spinner:#bb9af7,header:#9ece6a,border:#565f89' \
+          --delimiter=$'\t' \
+          --prompt='tmux session> ' \
+          --header='Ctrl-R refreshes sessions' \
+          --track \
+          --id-nth=1 \
+          --bind "ctrl-r:reload($self --list | $self --colorize)"
+    )" || exit 130
+    name="$(
+      print -r -- "${choice%%$'\t'*}" |
+        perl -pe 's/\e\[[0-9;]*m//g; s/[[:space:]]+$//'
+    )"
+    print -r -- "$name"
+    return 0
+  fi
+
+  local -a lines
+  lines=("${(@f)rows}")
+  local i
+  for i in {1..${#lines[@]}}; do
+    print -r -- "$i) ${lines[$i]//$'\t'/  }" > /dev/tty
+  done
+  print -n -- "tmux session number> " > /dev/tty
+  read -r choice < /dev/tty
+  [[ "$choice" == <-> && "$choice" -ge 1 && "$choice" -le "${#lines[@]}" ]] || die "invalid selection"
+  name="${lines[$choice]%%$'\t'*}"
+  print -r -- "$name"
+}
+
+mode="attach"
+want_name=0
+want_list=0
+want_update_current=0
+want_choose=0
+want_colorize=0
+target=""
+
+while (( $# )); do
+  case "$1" in
+    --cc)
+      mode="cc"
+      ;;
+    --choose)
+      want_choose=1
+      ;;
+    --name)
+      want_name=1
+      ;;
+    --list)
+      want_list=1
+      ;;
+    --colorize)
+      want_colorize=1
+      ;;
+    --update-current)
+      want_update_current=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      target="${1:-}"
+      break
+      ;;
+    -*)
+      die "unknown option: $1"
+      ;;
+    *)
+      target="$1"
+      ;;
+  esac
+  shift
+done
+
+if (( want_colorize )); then
+  colorize_sessions
+  exit 0
+fi
+
+have "${TMUX_DIR_TMUX_BIN:-tmux}" || die "tmux is not installed"
+
+if (( want_update_current )); then
+  update_current_session
+  exit 0
+fi
+
+if (( want_list )); then
+  list_sessions
+  exit 0
+fi
+
+if (( want_name )); then
+  dir="$(canonical_dir "${target:-$PWD}")" || die "not a directory: ${target:-$PWD}"
+  name_for_dir "$dir"
+  exit 0
+fi
+
+if (( want_choose )) || [[ -z "$target" && -n "${SSH_CONNECTION:-}" ]] || [[ -z "$target" && -n "${TMUX:-}" ]]; then
+  session="$(choose_session)"
+  attach_session "$session" "$mode"
+fi
+
+if [[ -n "$target" && ! -d "$target" ]]; then
+  if session_exists "$target"; then
+    session="$target"
+    attach_session "$session" "$mode"
+  fi
+
+  match="$(list_sessions | awk -F '\t' -v q="$target" '$1 == q { print $1; found=1 } END { exit found ? 0 : 1 }' 2>/dev/null || true)"
+  [[ -n "$match" ]] || die "no session or directory named: $target"
+  session="$match"
+  attach_session "$session" "$mode"
+fi
+
+dir="$(canonical_dir "${target:-$PWD}")" || die "not a directory: ${target:-$PWD}"
+session="$(name_for_dir "$dir")"
+ensure_session "$session" "$dir"
+attach_session "$session" "$mode" "$dir"
